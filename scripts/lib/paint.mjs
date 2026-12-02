@@ -17,9 +17,9 @@ export function paintTile(game, atlas, petal, count, createCanvas) {
     appendChild() {},
   };
   const slot = {
-    kc: petal.id,
-    vc: game.superRarity.id,
-    Hh: count,
+    [game.slot.petal]: petal.id,
+    [game.slot.rarity]: game.superRarity.id,
+    [game.slot.count]: count,
     offsetLeft: padding,
     offsetTop: padding,
     offsetWidth: tileSize,
@@ -41,6 +41,6 @@ export function paintAtlasCell(game, petal, rarity, createCanvas) {
   ctx.clip();
   game.draw(ctx, petal, rarity);
   game.label(ctx, petal);
-  canvas.uh = canvas.width;
+  canvas[game.rendering.atlasCell] = canvas.width;
   return canvas;
 }

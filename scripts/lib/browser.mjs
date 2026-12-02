@@ -15,13 +15,19 @@ export async function openRenderer(game, fontBytes) {
     const context = await browser.newContext({ deviceScaleFactor: 2 });
     const page = await context.newPage();
     await page.evaluate(
-      async ({ runtime, rendering, rarity, font }) => {
+      async ({ runtime, rendering, rarity, slot, font }) => {
         window.IS_PROD = true;
-        CanvasRenderingContext2D.prototype.As = function (scale) {
+        CanvasRenderingContext2D.prototype[rendering.scaleMethod] = function (
+          scale,
+        ) {
           this.scale(scale, scale);
         };
         new Function(runtime)();
-        Object.assign(globalThis.result, { rendering, superRarity: rarity });
+        Object.assign(globalThis.result, {
+          rendering,
+          superRarity: rarity,
+          slot,
+        });
         const face = new FontFace(
           rendering.font,
           `url(data:font/ttf;base64,${font})`,
@@ -33,6 +39,7 @@ export async function openRenderer(game, fontBytes) {
         runtime: game.runtimeCode,
         rendering: game.rendering,
         rarity: { id: game.superRarity.id },
+        slot: game.slot,
         font: fontBytes.toString("base64"),
       },
     );

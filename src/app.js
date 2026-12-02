@@ -53,7 +53,7 @@ function label(count) {
       offsetLeft: padding,
       offsetTop: padding,
       offsetWidth: tileSize,
-      Hh: count,
+      [data.slot.count]: count,
     });
     labels.set(count, canvas.toDataURL());
   }

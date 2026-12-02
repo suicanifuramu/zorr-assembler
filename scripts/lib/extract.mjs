@@ -131,19 +131,50 @@ export function extract(source, { Path2D }) {
         iconLabels.push(p);
       if (
         p.node.params.length === 3 &&
-        ["Hh", "offsetTop", "scrollTop", "showIcons", "strokeText"].every((k) =>
-          seen.has(k),
-        )
+        [
+          "drawImage",
+          "offsetTop",
+          "scrollTop",
+          "showIcons",
+          "strokeText",
+        ].every((k) => seen.has(k))
       )
         listRenderers.push(p);
     },
   });
   const raw = unique(rawRecipes, "recipe text");
   const rarity = unique(rarityArrays, "rarity table");
-  const iconBody = unique(iconBodies, "icon body renderer");
   const iconLabel = unique(iconLabels, "icon name renderer");
+  // Mob icons use the same position arguments, so pair the petal renderer with
+  // the icon name pass: the atlas draws them back to back in the same block.
+  const iconBody = unique(
+    iconBodies.filter((body) => drawsBeforeLabel(body, iconLabel)),
+    "petal icon renderer",
+  );
   const listRenderer = unique(listRenderers, "slot canvas renderer");
   const font = unique([...new Set(defaultFonts)], "production default font");
+  function drawsBeforeLabel(body, label) {
+    const bodyBinding = body.scope.getBinding(body.node.id.name);
+    const references = label.scope.getBinding(
+      label.node.id.name,
+    )?.referencePaths;
+    if (!bodyBinding || !references)
+      throw new Error("Icon renderer bindings were not found");
+    return references.some((ref) => {
+      if (!ref.parentPath.isCallExpression()) return false;
+      const previous = ref.parentPath.getStatementParent()?.getPrevSibling();
+      if (!previous?.node) return false;
+      let found = false;
+      previous.traverse({
+        CallExpression(call) {
+          if (!t.isIdentifier(call.node.callee)) return;
+          const binding = call.scope.getBinding(call.node.callee.name);
+          if (binding?.path.node === bodyBinding.path.node) found = true;
+        },
+      });
+      return found;
+    });
+  }
   const replacements = new Map();
   const hostBindings = new Map();
   const bindHost = (p, name, value) => {
@@ -157,7 +188,10 @@ export function extract(source, { Path2D }) {
   const hostMember = (name) =>
     t.memberExpression(t.identifier("host"), t.identifier(name));
   const tileSizes = new Set();
+  const scaleMethods = new Set();
   const quantityPasses = [];
+  let quantityCount;
+  let atlasCellField;
   listRenderer.traverse({
     CallExpression(p) {
       const n = p.node;
@@ -188,17 +222,35 @@ export function extract(source, { Path2D }) {
             ),
           ]),
         );
-      if (key(n.callee) === "drawImage")
-        bindHost(p, n.arguments[0].name, hostMember("atlas"));
+      if (key(n.callee) === "drawImage") {
+        const atlas = n.arguments[0];
+        bindHost(p, atlas.name, hostMember("atlas"));
+        // drawImage(atlas, cell * column, cell * row, cell, cell, ...)
+        const cell = n.arguments[1];
+        if (
+          t.isBinaryExpression(cell, { operator: "*" }) &&
+          t.isIdentifier(cell.left)
+        ) {
+          const init = p.scope.getBinding(cell.left.name)?.path.node.init;
+          if (
+            t.isMemberExpression(init) &&
+            !init.computed &&
+            t.isIdentifier(init.object, { name: atlas.name }) &&
+            t.isIdentifier(init.property)
+          )
+            atlasCellField = init.property.name;
+        }
+      }
       const scale = n.arguments[0];
       if (
-        key(n.callee) === "As" &&
         t.isBinaryExpression(scale, { operator: "/" }) &&
         t.isMemberExpression(scale.left) &&
         key(scale.left) === "offsetWidth" &&
         t.isNumericLiteral(scale.right)
-      )
+      ) {
         tileSizes.add(scale.right.value);
+        scaleMethods.add(key(n.callee));
+      }
     },
     MemberExpression(p) {
       if (key(p.node) === "showIcons")
@@ -219,6 +271,7 @@ export function extract(source, { Path2D }) {
     ForOfStatement(p) {
       const calls = new Set();
       let quantityText = false;
+      let countField;
       p.traverse({
         CallExpression(q) {
           if (t.isMemberExpression(q.node.callee))
@@ -231,13 +284,18 @@ export function extract(source, { Path2D }) {
             t.isStringLiteral(n.left, { value: "x" }) &&
             t.isCallExpression(n.right) &&
             t.isMemberExpression(n.right.arguments[0]) &&
-            key(n.right.arguments[0]) === "Hh"
-          )
+            t.isIdentifier(n.right.arguments[0].object) &&
+            t.isIdentifier(n.right.arguments[0].property)
+          ) {
             quantityText = true;
+            countField = n.right.arguments[0].property.name;
+          }
         },
       });
-      if (quantityText && calls.has("strokeText") && calls.has("fillText"))
+      if (quantityText && calls.has("strokeText") && calls.has("fillText")) {
         quantityPasses.push(p);
+        quantityCount = countField;
+      }
     },
     IfStatement(p) {
       if (
@@ -248,6 +306,8 @@ export function extract(source, { Path2D }) {
     },
   });
   const quantityPass = unique(quantityPasses, "quantity label pass");
+  if (!quantityCount)
+    throw new Error("Quantity label count field was not found");
   for (const fn of [iconLabel, quantityPass])
     fn.traverse({
       AssignmentExpression(p) {
@@ -288,6 +348,38 @@ export function extract(source, { Path2D }) {
         }
       },
     });
+  if (!atlasCellField) throw new Error("Atlas cell size field was not found");
+  const scaleMethod = unique([...scaleMethods], "canvas scale helper");
+  // Slot fields read by the list renderer, so the build adapter provides the
+  // same object shape as the game.
+  let petalField;
+  let rarityField;
+  listRenderer.traverse({
+    MemberExpression(p) {
+      if (
+        !p.node.computed ||
+        !generate(p.node.property).code.includes("petal-")
+      )
+        return;
+      const fields = [];
+      p.get("property").traverse({
+        ReferencedIdentifier(q) {
+          let init = q.scope.getBinding(q.node.name)?.path.node.init;
+          if (t.isConditionalExpression(init)) init = init.alternate;
+          if (
+            t.isMemberExpression(init) &&
+            !init.computed &&
+            t.isIdentifier(init.property)
+          )
+            fields.push(init.property.name);
+        },
+      });
+      if (fields.length === 2) [petalField, rarityField] = fields;
+    },
+  });
+  if (!petalField || !rarityField)
+    throw new Error("Slot mapping fields were not found");
+  const slot = { petal: petalField, rarity: rarityField, count: quantityCount };
   const iconSizes = new Set();
   for (const ref of iconBody.scope.getBinding(iconBody.node.id.name)
     .referencePaths) {
@@ -302,7 +394,7 @@ export function extract(source, { Path2D }) {
           if (
             n.start < ref.node.start &&
             t.isMemberExpression(n.callee) &&
-            key(n.callee) === "As" &&
+            key(n.callee) === scaleMethod &&
             t.isBinaryExpression(a, { operator: "/" }) &&
             t.isNumericLiteral(a.left, { value: 1 }) &&
             t.isNumericLiteral(a.right)
@@ -380,6 +472,7 @@ export function extract(source, { Path2D }) {
     });
   const prefixEnd = recipeInit.statement.end;
   const extras = new Map();
+  const collecting = new Set();
   const overrides = [];
   const scheduleCandidates = [];
   let propertyName;
@@ -464,10 +557,11 @@ export function extract(source, { Path2D }) {
           (b.scope === dataScope && b.path.node.end <= prefixEnd)
         )
           return;
-        if (extras.has(b.path.node)) return;
+        if (extras.has(b.path.node) || collecting.has(b.path.node)) return;
         if (hostBindings.has(b.path.node)) return;
+        const replaced = replacements.has(b.path.node);
         let declaration;
-        if (replacements.has(b.path.node)) {
+        if (replaced) {
           declaration = t.variableDeclaration("const", [
             t.variableDeclarator(
               t.identifier(q.node.name),
@@ -478,8 +572,14 @@ export function extract(source, { Path2D }) {
         else if (b.path.isVariableDeclarator())
           declaration = t.variableDeclaration("const", [b.path.node]);
         else throw new Error(`Unsupported renderer dependency: ${q.node.name}`);
+        // Dependencies first: a collected declaration may read a value declared
+        // later in the game bundle (e.g. `const gp = go`).
+        if (!replaced) {
+          collecting.add(b.path.node);
+          collect(b.path);
+          collecting.delete(b.path.node);
+        }
         extras.set(b.path.node, declaration);
-        if (!replacements.has(b.path.node)) collect(b.path);
       },
       CallExpression(q) {
         if (
@@ -543,6 +643,7 @@ export function extract(source, { Path2D }) {
     ),
   );
   const clientDeps = new Map();
+  const collectingClient = new Set();
   function collectClient(p) {
     p.traverse({
       ReferencedIdentifier(q) {
@@ -551,38 +652,39 @@ export function extract(source, { Path2D }) {
           !b ||
           contains(p.node, b.path.node) ||
           provided.has(b.path.node) ||
-          clientDeps.has(b.path.node)
+          clientDeps.has(b.path.node) ||
+          collectingClient.has(b.path.node)
         )
           return;
-        if (replacements.has(b.path.node))
-          clientDeps.set(
-            b.path.node,
-            t.variableDeclaration("const", [
-              t.variableDeclarator(
-                t.identifier(q.node.name),
-                replacements.get(b.path.node),
-              ),
-            ]),
-          );
-        else if (b.path.isFunctionDeclaration())
-          clientDeps.set(b.path.node, b.path.node);
+        const replaced = replacements.has(b.path.node);
+        let declaration;
+        if (replaced)
+          declaration = t.variableDeclaration("const", [
+            t.variableDeclarator(
+              t.identifier(q.node.name),
+              replacements.get(b.path.node),
+            ),
+          ]);
+        else if (b.path.isFunctionDeclaration()) declaration = b.path.node;
         else if (b.path.isVariableDeclarator() && b.kind === "const")
-          clientDeps.set(
-            b.path.node,
-            t.variableDeclaration("const", [b.path.node]),
-          );
+          declaration = t.variableDeclaration("const", [b.path.node]);
         else
           throw new Error(
             `Unsupported quantity label dependency: ${q.node.name}`,
           );
-        if (!replacements.has(b.path.node)) collectClient(b.path);
+        if (!replaced) {
+          collectingClient.add(b.path.node);
+          collectClient(b.path);
+          collectingClient.delete(b.path.node);
+        }
+        clientDeps.set(b.path.node, declaration);
       },
     });
   }
   collectClient(quantityPass);
   const quantityFunction = parse(
     `function drawQuantity(${contextName},slot){` +
-      `${contextName}.As??=function(s){this.scale(s,s)};` +
+      `${contextName}.${scaleMethod}??=function(s){this.scale(s,s)};` +
       `const ${scrollerName}={scrollTop:0},${pass.right.name}=[[slot,undefined]];}`,
   ).program.body[0];
   quantityFunction.body.body.push(pass);
@@ -602,8 +704,21 @@ export function extract(source, { Path2D }) {
   ).code;
   const context = vm.createContext({
     Path2D,
+    URL,
+    URLSearchParams,
     console: { log() {} },
-    window: { IS_PROD: true, devicePixelRatio: 2 },
+    // Minimal browser surface for the few game initializers pulled in with the
+    // renderer dependencies (URL flags, screen size); no DOM is touched.
+    window: {
+      IS_PROD: true,
+      devicePixelRatio: 2,
+      location: { search: "" },
+      screen: { width: 1280, height: 800 },
+      innerWidth: 1280,
+      innerHeight: 800,
+      clearTimeout() {},
+      setTimeout,
+    },
     ResizeObserver: class {
       observe() {}
     },
@@ -642,7 +757,14 @@ export function extract(source, { Path2D }) {
     quantityCode,
     superRarity,
     intervalMs: schedule.intervalMs,
-    rendering: { iconSize, tileSize, font },
+    slot,
+    rendering: {
+      iconSize,
+      tileSize,
+      font,
+      scaleMethod,
+      atlasCell: atlasCellField,
+    },
     extraction: {
       apiAliases: aliases.size,
       recipeLine: raw.node.loc.start.line,

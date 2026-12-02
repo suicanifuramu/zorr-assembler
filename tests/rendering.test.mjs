@@ -29,7 +29,7 @@ const fontBytes = await readFile(
 );
 GlobalFonts.register(fontBytes, data.rendering.font);
 const proto = Object.getPrototypeOf(createCanvas(1, 1).getContext("2d"));
-proto.As ??= function (s) {
+proto[game.rendering.scaleMethod] ??= function (s) {
   this.scale(s, s);
 };
 const petal = game.recipes[0].inputs[0].petal;
@@ -206,7 +206,7 @@ test("label-free tile + shipped label pass equals the original slot rendering", 
           offsetLeft: padding,
           offsetTop: padding,
           offsetWidth: tileSize,
-          Hh: count,
+          [game.slot.count]: count,
         });
         const layered = pixels(canvas);
         const original = pixels(

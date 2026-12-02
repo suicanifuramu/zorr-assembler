@@ -151,6 +151,7 @@ async function main() {
       extraction: game.extraction,
     },
     intervalMs: game.intervalMs,
+    slot: game.slot,
     rendering: {
       ...game.rendering,
       ...tileRendering,
